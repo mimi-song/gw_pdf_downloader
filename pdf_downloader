@@ -1,0 +1,1112 @@
+import os
+import re
+import sys
+import asyncio
+import datetime
+import threading
+import urllib.parse
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+from playwright.async_api import async_playwright
+
+# ==========================================
+# [설정 영역] 메타빌드 스마트워크 전용
+# ==========================================
+LOGIN_URL = "https://gw.metabuild.co.kr"
+BOARD_MENU_URL = "https://gw.metabuild.co.kr/ekp/scr/smw/smwWorkMain?display=c&listType=BOX&srchId=WB403592390509808856836"
+DOWNLOAD_API = "https://gw.metabuild.co.kr/ekp/service/smw/file/execDownloadFiles"
+# 게시글 상세(첨부파일 목록 포함) 일괄 조회 API — payload: {"workIdList": ["WK...", ...]}
+DETAIL_API = "https://gw.metabuild.co.kr/ekp/service/smw/work/selectWork"
+# 게시글 상태 변경 API — payload: {workId, workBoxId, workStatusId(현재), nextStatusId(목표), ntcnSetupTrgt}
+STATUS_API = "https://gw.metabuild.co.kr/ekp/service/smw/work/updateWorkStatus"
+# 상태 ID (selectWork 응답의 workStatusVOList에서 확인)
+DONE_STATUS_ID = "SS403585426446376356750"  # 완료
+# 이 상태일 때만 '완료'로 변경한다 (보완필요는 자동 처리하면 안 되므로 제외)
+CHANGEABLE_STATUS_IDS = {
+    "SS40358542644617334615",   # 등록
+    "SS403585426446305016183",  # 제출
+}
+
+# 로그인 세션(쿠키)을 실행 간에 유지하기 위한 전용 브라우저 프로필 폴더
+PROFILE_DIR = os.path.join(os.path.expanduser("~"), ".gw_downloader_profile")
+
+# 기본 저장 경로의 상위 폴더 (여기에 "{YYYY}년\{M}월" 하위 폴더가 붙는다)
+BASE_SAVE_DIR = r"D:\5. 법인&여비수당&개인경비\01. 법인카드"
+
+# 게시글 제목 선택자
+POST_LINK_SELECTOR = "a.subject, a._work_subject, td.subject a, div.subject a"
+
+# 상세 화면 로딩 판단용: 첨부파일 영역만 인정 (목록 화면의 버튼과 겹치지 않도록)
+DETAIL_MARKER_SELECTOR = "div.attach_file, input[name='file_checkbox'], button._downBtn"
+# 상세 → 목록 복귀 버튼 (실제 확인된 버튼: <button class="btn btn_list listBtn">목록</button>)
+CLOSE_BUTTON_SELECTOR = "button.listBtn, button.btn_list, a.btn_list, button.btn_close, a.btn_close, .layer_close, .btn_lst"
+
+# True면 PDF만 저장, False면 전체 첨부파일 저장
+PDF_ONLY = True
+
+# 게시글 ID / 파일 ID 패턴 (payload 분석 결과: trgtId=SC..., fileIdArrStr=WF..., workId=WK...)
+TRGT_ID_RE = re.compile(r"SC\d{15,}")
+FILE_ID_RE = re.compile(r"WF\d{15,}")
+WORK_ID_RE = re.compile(r"WK\d{15,}")
+
+# 이 게시판의 workBoxId (감청 중 다른 화면의 글이 섞여 수집되는 것을 거르는 용도)
+BOARD_WB_ID = re.search(r"srchId=(WB\d+)", BOARD_MENU_URL).group(1)
+# ==========================================
+
+COL_PINK_BG = "#FFF0F3"
+COL_PINK_CARD = "#FFFFFF"
+COL_PINK_MAIN = "#FF6B8B"
+COL_PINK_HOVER = "#FF477E"
+COL_TEXT_MAIN = "#2B2D42"
+COL_TEXT_SUB = "#8D99AE"
+COL_BORDER = "#FFCCD5"
+
+
+class GroupwareDownloaderApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("🎀 GW Downloader 🎀")
+        self.root.geometry("520x760")
+
+        # 창 제목줄/작업표시줄 아이콘: 내장 픽셀 하트 (파일 의존 없음 → exe에서도 항상 적용)
+        # exe 파일 자체의 아이콘은 빌드 시 --icon 옵션이 담당
+        try:
+            self._icon_img = self._build_pixel_heart(scale=3, main_color=COL_PINK_MAIN)
+            self.root.iconphoto(True, self._icon_img)
+        except Exception:
+            pass
+        self.root.configure(bg=COL_PINK_BG)
+        self.root.resizable(False, False)
+
+        last_month = datetime.date.today().replace(day=1) - datetime.timedelta(days=1)
+        if os.path.isdir(os.path.splitdrive(BASE_SAVE_DIR)[0] + "\\"):
+            default_dir = os.path.join(BASE_SAVE_DIR, f"{last_month.year}년", f"{last_month.month}월")
+        else:
+            # 해당 드라이브가 없는 PC(동료 배포 등)에서는 바탕화면으로 폴백
+            default_dir = os.path.join(self._find_desktop(), f"{last_month:%y%m}_법인카드_pdf")
+        self.download_path = tk.StringVar(value=default_dir)
+        self.is_running = False
+        self._confirm_event = None  # "목록 준비 완료" 대기용 (팝업 대신 메인 버튼으로 확인)
+
+        self.style = ttk.Style()
+        self.style.theme_use("clam")
+
+        header_frame = tk.Frame(root, bg=COL_PINK_MAIN, height=112)
+        header_frame.pack(fill="x")
+        header_frame.pack_propagate(False)
+
+        # 스크립트 폴더에 logo.png / logo.gif가 있으면 그 이미지, 없으면 내장 픽셀 하트
+        self._header_img = self._load_header_image()
+
+        title_row = tk.Frame(header_frame, bg=COL_PINK_MAIN)
+        title_row.pack(pady=(16, 0))
+
+        tk.Label(title_row, image=self._header_img, bg=COL_PINK_MAIN).pack(side="left", padx=(0, 10))
+        lb_title = tk.Label(title_row, text="GW File Downloader", font=("Malgun Gothic", 16, "bold"), fg="#FFFFFF", bg=COL_PINK_MAIN)
+        lb_title.pack(side="left")
+        tk.Label(title_row, image=self._header_img, bg=COL_PINK_MAIN).pack(side="left", padx=(10, 0))
+
+        lb_sub = tk.Label(header_frame, text="✧˖° 그룹웨어 첨부파일 일괄 다운로드 °˖✧", font=("Malgun Gothic", 9), fg="#FFE5EC", bg=COL_PINK_MAIN)
+        lb_sub.pack(pady=(4, 0))
+
+        lb_deco = tk.Label(header_frame, text="₊˚⊹ ᡣ𐭩 ♡ 𐭩ᡣ ⊹˚₊", font=("Malgun Gothic", 8), fg="#FFB3C6", bg=COL_PINK_MAIN)
+        lb_deco.pack(pady=(1, 0))
+
+        container = tk.Frame(root, bg=COL_PINK_BG)
+        container.pack(fill="both", expand=True, padx=20, pady=20)
+
+        path_card = tk.LabelFrame(container, text=" 📁 저장 경로 ", font=("Malgun Gothic", 9, "bold"), fg=COL_PINK_MAIN, bg=COL_PINK_CARD, bd=1, relief="solid", highlightbackground=COL_BORDER)
+        path_card.pack(fill="x", pady=(0, 15), ipady=8, padx=2)
+
+        path_inner = tk.Frame(path_card, bg=COL_PINK_CARD)
+        path_inner.pack(fill="x", padx=12, pady=5)
+
+        self.entry_path = tk.Entry(path_inner, textvariable=self.download_path, font=("Malgun Gothic", 9), bd=1, relief="solid", highlightthickness=0)
+        self.entry_path.pack(side="left", fill="x", expand=True, ipady=4)
+
+        btn_browse = tk.Button(path_inner, text="📂 폴더 선택", command=self.browse_folder, font=("Malgun Gothic", 9, "bold"), bg=COL_PINK_BG, fg=COL_PINK_MAIN, activebackground=COL_PINK_MAIN, activeforeground="#FFFFFF", bd=1, relief="solid", cursor="hand2", padx=10)
+        btn_browse.pack(side="right", padx=(8, 0))
+
+        opt_row = tk.Frame(container, bg=COL_PINK_BG)
+        opt_row.pack(fill="x", pady=(0, 12))
+
+        self.mark_done = tk.BooleanVar(value=True)
+        chk_done = tk.Checkbutton(opt_row, text="🏁 다운로드 성공한 글은 상태를 '완료'로 변경", variable=self.mark_done, font=("Malgun Gothic", 9), bg=COL_PINK_BG, fg=COL_TEXT_MAIN, activebackground=COL_PINK_BG, selectcolor="#FFFFFF", cursor="hand2")
+        chk_done.pack(anchor="w")
+
+        log_card = tk.LabelFrame(container, text=" 💌 진행 상태 ", font=("Malgun Gothic", 9, "bold"), fg=COL_PINK_MAIN, bg=COL_PINK_CARD, bd=1, relief="solid")
+        log_card.pack(fill="both", expand=True, pady=(0, 15), ipady=5, padx=2)
+
+        log_inner = tk.Frame(log_card, bg=COL_PINK_CARD)
+        log_inner.pack(fill="both", expand=True, padx=12, pady=5)
+
+        self.txt_log = tk.Text(log_inner, state="disabled", font=("Malgun Gothic", 9), bd=1, relief="solid", fg=COL_TEXT_MAIN, bg="#FFF9FA", wrap="word")
+        self.txt_log.pack(side="left", fill="both", expand=True)
+        self.txt_log.tag_configure("bold", font=("Malgun Gothic", 9, "bold"))
+        self.txt_log.tag_configure("ok", foreground="#1F9D55")
+        self.txt_log.tag_configure("fail", foreground="#E5484D")
+        self.txt_log.tag_configure("dim", foreground=COL_TEXT_SUB)
+        self.txt_log.tag_configure("accent", foreground=COL_PINK_HOVER)
+        self.txt_log.tag_configure("done", foreground=COL_PINK_HOVER, font=("Malgun Gothic", 9, "bold"))
+
+        self.style.configure("Pink.Vertical.TScrollbar", background=COL_PINK_BG, troughcolor="#FFF0F3", bordercolor=COL_BORDER)
+        scrollbar = ttk.Scrollbar(log_inner, orient="vertical", command=self.txt_log.yview, style="Pink.Vertical.TScrollbar")
+        scrollbar.pack(side="right", fill="y")
+        self.txt_log.configure(yscrollcommand=scrollbar.set)
+
+        self.btn_run = tk.Button(container, text="💖 다운로드 프로세스 시작 💖", font=("Malgun Gothic", 11, "bold"), bg=COL_PINK_MAIN, fg="#FFFFFF", activebackground=COL_PINK_HOVER, activeforeground="#FFFFFF", bd=0, relief="flat", cursor="hand2", command=self.on_run_clicked)
+        self.btn_run.pack(fill="x", ipady=10)
+
+    def on_run_clicked(self):
+        # 준비 완료 대기 중이면 그 신호로 사용, 아니면 프로세스 시작
+        if self._confirm_event is not None:
+            self._confirm_event.set()
+            return
+        self.start_automation_thread()
+
+    @staticmethod
+    def _find_desktop():
+        """바탕화면 경로 탐색 (OneDrive로 이동된 바탕화면 포함)"""
+        home = os.path.expanduser("~")
+        candidates = [
+            os.path.join(home, "Desktop"),
+            os.path.join(home, "OneDrive", "Desktop"),
+            os.path.join(home, "OneDrive", "바탕 화면"),
+        ]
+        for path in candidates:
+            if os.path.isdir(path):
+                return path
+        return candidates[0]
+
+    # ---------- 헤더 이미지 ----------
+    def _load_header_image(self):
+        """logo.png/logo.gif를 찾아서 사용, 없으면 내장 픽셀 하트를 그린다.
+        PyInstaller로 exe를 만들 땐 --add-data로 넣은 리소스(sys._MEIPASS)도 탐색."""
+        base_dirs = []
+        if getattr(sys, "_MEIPASS", None):
+            base_dirs.append(sys._MEIPASS)
+        base_dirs.append(os.path.dirname(os.path.abspath(__file__)))
+
+        for base_dir in base_dirs:
+            for name in ("logo.png", "logo.gif"):
+                path = os.path.join(base_dir, name)
+                if os.path.exists(path):
+                    try:
+                        img = tk.PhotoImage(file=path)
+                        # 헤더 높이에 맞게 축소 (약 56px 이하로)
+                        factor = max(1, (img.height() + 55) // 56)
+                        if factor > 1:
+                            img = img.subsample(factor, factor)
+                        return img
+                    except Exception:
+                        pass
+        return self._build_pixel_heart()
+
+    def _build_pixel_heart(self, scale=3, main_color="#FFFFFF", light_color="#FFD6DE"):
+        """이미지 파일 없이 코드로 그리는 8비트 하트 (빈 픽셀은 투명)"""
+        rows = [
+            "..aa...aa..",
+            ".aaaa.aaaa.",
+            "aabaaaaaaaa",
+            "abbaaaaaaaa",
+            "aabaaaaaaaa",
+            ".aaaaaaaaa.",
+            "..aaaaaaa..",
+            "...aaaaa...",
+            "....aaa....",
+            ".....a.....",
+        ]
+        colors = {"a": main_color, "b": light_color}
+        img = tk.PhotoImage(width=len(rows[0]) * scale, height=len(rows) * scale)
+        for y, row in enumerate(rows):
+            for x, ch in enumerate(row):
+                color = colors.get(ch)
+                if color:
+                    img.put(color, to=(x * scale, y * scale, (x + 1) * scale, (y + 1) * scale))
+        return img
+
+    def browse_folder(self):
+        selected_dir = filedialog.askdirectory()
+        if selected_dir:
+            self.download_path.set(selected_dir)
+
+    # ---------- tkinter는 스레드 세이프하지 않으므로 모든 UI 갱신은 after()로 메인 스레드에 위임 ----------
+    def log(self, message, bold=False):
+        self.root.after(0, self._append_log, message, bold)
+
+    def _append_log(self, message, bold=False):
+        # 로그 내용으로 스타일 자동 판별
+        if bold and "🏁" in message:
+            tag = "done"
+        elif bold:
+            tag = "bold"
+        elif "💾" in message:
+            tag = "ok"
+        elif "💔" in message or "⚠️" in message or "오류" in message or "[실패]" in message:
+            tag = "fail"
+        elif "🙈" in message or "🍃" in message or "이미 '완료'" in message or "🚫" in message:
+            tag = "dim"
+        elif "🎉" in message or "♡" in message:
+            tag = "accent"
+        else:
+            tag = None
+
+        self.txt_log.configure(state="normal")
+        if tag:
+            self.txt_log.insert(tk.END, message + "\n", tag)
+        else:
+            self.txt_log.insert(tk.END, message + "\n")
+        self.txt_log.see(tk.END)
+        self.txt_log.configure(state="disabled")
+
+    def _set_finished(self, download_count, skip_count, fail_count):
+        self.is_running = False
+        self.btn_run.configure(text="💖 다운로드 프로세스 시작 💖", bg=COL_PINK_MAIN, state="normal")
+
+    async def wait_user_confirm(self):
+        """팝업 대신 메인 버튼을 '준비 완료' 버튼으로 바꿔서 클릭을 기다린다"""
+        ev = threading.Event()
+        self._confirm_event = ev
+
+        def arm():
+            self.btn_run.configure(text="🌸 목록 준비되면 여기를 클릭 🌸", bg=COL_PINK_HOVER, state="normal")
+
+        self.root.after(0, arm)
+        await asyncio.get_event_loop().run_in_executor(None, ev.wait)
+        self._confirm_event = None
+
+        def disarm():
+            # 대기 중에 체크박스를 바꿨을 수 있으므로, 실제 작업 시작 직전에 다시 읽는다
+            self._mark_done_flag = bool(self.mark_done.get())
+            self.btn_run.configure(text="🎠 작업 진행 중...", bg=COL_TEXT_SUB, state="disabled")
+
+        self.root.after(0, disarm)
+
+    def start_automation_thread(self):
+        if self.is_running:
+            return
+
+        d_path = self.download_path.get()
+        if not os.path.exists(d_path):
+            try:
+                os.makedirs(d_path)
+            except Exception as e:
+                messagebox.showerror("오류", f"저장 폴더를 생성할 수 없습니다:\n{e}")
+                return
+
+        self.is_running = True
+        # tkinter 변수는 메인 스레드에서만 안전하게 읽을 수 있으므로 여기서 스냅샷
+        self._mark_done_flag = bool(self.mark_done.get())
+        self.btn_run.configure(text="🎠 작업 진행 중...", bg=COL_TEXT_SUB, state="disabled")
+        self.txt_log.configure(state="normal")
+        self.txt_log.delete("1.0", tk.END)
+        self.txt_log.configure(state="disabled")
+
+        threading.Thread(target=self.run_async_main, args=(d_path,), daemon=True).start()
+
+    def run_async_main(self, d_path):
+        asyncio.run(self.automation_logic(d_path))
+
+    # ---------- 프레임 탐색 유틸 ----------
+    async def find_frame_with(self, page, selector):
+        """selector가 실제로 존재하는 프레임을 반환 (메인 프레임 포함)"""
+        for frame in page.frames:
+            try:
+                if await frame.query_selector(selector):
+                    return frame
+            except Exception:
+                continue
+        return None
+
+    async def wait_frame_with(self, page, selector, timeout_ms=7000):
+        """selector를 가진 프레임이 나타날 때까지 폴링 (0.25초 간격)"""
+        for _ in range(max(1, int(timeout_ms / 250))):
+            frame = await self.find_frame_with(page, selector)
+            if frame:
+                return frame
+            await asyncio.sleep(0.25)
+        return None
+
+    async def find_visible_list_frame(self, page):
+        """'보이는' 게시글이 가장 많은 프레임을 반환.
+        (상세 화면 등에 목록 비슷한 링크가 한두 개 보이는 경우가 있어,
+        첫 매칭이 아니라 개수가 최대인 프레임을 골라야 진짜 목록을 잡는다)"""
+        best_frame, best_count = None, 0
+        for frame in page.frames:
+            try:
+                els = await frame.query_selector_all(POST_LINK_SELECTOR)
+            except Exception:
+                continue
+            count = 0
+            for el in els:
+                try:
+                    if await el.is_visible():
+                        count += 1
+                except Exception:
+                    continue
+            if count > best_count:
+                best_frame, best_count = frame, count
+        return best_frame
+
+    async def wait_visible_list_frame(self, page, timeout_ms=7000):
+        for _ in range(max(1, int(timeout_ms / 250))):
+            frame = await self.find_visible_list_frame(page)
+            if frame:
+                return frame
+            await asyncio.sleep(0.25)
+        return None
+
+    async def get_visible_posts(self, frame):
+        """숨겨진 요소를 제외한, 실제로 보이는 게시글 링크만 반환"""
+        posts = []
+        for el in await frame.query_selector_all(POST_LINK_SELECTOR):
+            try:
+                if await el.is_visible():
+                    posts.append(el)
+            except Exception:
+                continue
+        return posts
+
+    async def find_in_context(self, context, selector):
+        """컨텍스트의 모든 페이지(팝업 포함)에서 selector를 가진 프레임을 탐색"""
+        for pg in context.pages:
+            frame = await self.find_frame_with(pg, selector)
+            if frame:
+                return frame
+        return None
+
+    async def find_visible_in_context(self, context, selector):
+        """컨텍스트 전체에서 '보이는' 요소만 탐색 (숨은 잔여 DOM 오인 방지)"""
+        for pg in context.pages:
+            for frame in pg.frames:
+                try:
+                    els = await frame.query_selector_all(selector)
+                except Exception:
+                    continue
+                for el in els[:5]:
+                    try:
+                        if await el.is_visible():
+                            return el
+                    except Exception:
+                        continue
+        return None
+
+    async def wait_detail_loaded(self, context, timeout_ms=7000):
+        """상세가 팝업/레이어/같은 페이지 어느 쪽으로 열리든:
+        파일 ID 응답이 감청되거나 '보이는' 첨부 영역 DOM이 나타나면 로딩 완료로 판단"""
+        for _ in range(max(1, int(timeout_ms / 250))):
+            if self._sniffed_file_ids:
+                return True
+            if await self.find_visible_in_context(context, DETAIL_MARKER_SELECTOR):
+                return True
+            await asyncio.sleep(0.25)
+        return False
+
+    async def collect_ids(self, context):
+        """상세 화면에서 trgtId(SC...)와 파일 ID(WF...) 후보를 수집. 팝업 포함 전체 페이지 대상.
+
+        - trgtId: 첨부 박스 div의 id가 "WK..._SC..." 형태이므로 여기서 추출 (가장 정확)
+        - 파일 ID(WF...): DOM에는 없고 상세 로딩 시 AJAX 응답에만 있으므로
+          네트워크 감청 버퍼(self._sniffed_*)에서 가져오고, DOM 스캔은 보조로 사용
+        """
+        trgt_ids, file_ids = [], []
+
+        # 보이는 첨부 박스의 SC id를 최우선, 숨은 잔여 DOM의 id는 후순위 후보로
+        hidden_trgt_ids = []
+        for pg in context.pages:
+            for frame in pg.frames:
+                try:
+                    attach_divs = await frame.query_selector_all("div.attach_file")
+                except Exception:
+                    continue
+                for attach_div in attach_divs:
+                    div_id = await attach_div.get_attribute("id") or ""
+                    m = TRGT_ID_RE.search(div_id)
+                    if not m:
+                        continue
+                    try:
+                        visible = await attach_div.is_visible()
+                    except Exception:
+                        visible = False
+                    (trgt_ids if visible else hidden_trgt_ids).append(m.group(0))
+        trgt_ids += hidden_trgt_ids
+
+        # 네트워크 응답에서 수집된 ID (파일 ID의 주 출처)
+        trgt_ids += list(self._sniffed_trgt_ids)
+        file_ids += list(self._sniffed_file_ids)
+
+        # 보조: 프레임 HTML 스캔 (혹시 DOM에 박혀 있는 경우)
+        for pg in context.pages:
+            for frame in pg.frames:
+                try:
+                    html = await frame.content()
+                except Exception:
+                    continue
+                trgt_ids += TRGT_ID_RE.findall(html)
+                file_ids += FILE_ID_RE.findall(html)
+
+        # 순서 유지하며 중복 제거
+        return list(dict.fromkeys(trgt_ids)), list(dict.fromkeys(file_ids))
+
+    # ---------- 핵심: 클릭 대신 다운로드 API 직접 호출 ----------
+    async def download_via_api(self, context, trgt_ids, file_id, d_path):
+        """trgtId 후보를 순서대로 시도해서 파일을 직접 받는다.
+        반환: ("ok"|"skip"|"fail", 파일명 또는 사유)"""
+        for trgt_id in trgt_ids:
+            try:
+                resp = await context.request.post(
+                    DOWNLOAD_API,
+                    form={"trgtId": trgt_id, "fileIdArrStr": file_id},
+                    headers={"Referer": BOARD_MENU_URL},
+                    timeout=30000,
+                )
+            except Exception as e:
+                return ("fail", f"{file_id} 요청 오류: {e}")
+
+            cd = resp.headers.get("content-disposition", "")
+            if not (resp.ok and "filename" in cd):
+                continue  # 이 trgtId가 아님 → 다음 후보 시도
+
+            m = re.search(r'filename="?([^";]+)', cd)
+            fname = urllib.parse.unquote(m.group(1)) if m else f"{file_id}.bin"
+
+            if PDF_ONLY and not fname.lower().endswith(".pdf"):
+                return ("skip", fname)
+
+            body = await resp.body()
+
+            # 파일명 충돌 시 (1), (2) 붙이기
+            save_path = os.path.join(d_path, fname)
+            base, ext = os.path.splitext(save_path)
+            n = 1
+            while os.path.exists(save_path):
+                save_path = f"{base}({n}){ext}"
+                n += 1
+
+            with open(save_path, "wb") as f:
+                f.write(body)
+            return ("ok", os.path.basename(save_path))
+
+        return ("fail", f"{file_id}: 유효한 trgtId를 찾지 못함 (후보 {len(trgt_ids)}개)")
+
+    async def _detail_visible(self, main_page):
+        """상세 화면 표식(목록 버튼/첨부 영역/다운로드 버튼)이 화면에 보이는지.
+        주의: 상세 화면에는 글 자신의 제목 링크가 보여서 '게시글이 보인다'로는
+        목록/상세를 구분할 수 없다. 반드시 이 표식으로 판단할 것."""
+        for frame in main_page.frames:
+            try:
+                els = await frame.query_selector_all("button.listBtn, div.attach_file, button._downBtn")
+            except Exception:
+                continue
+            for el in els[:5]:
+                try:
+                    if await el.is_visible():
+                        return True
+                except Exception:
+                    continue
+        return False
+
+    async def go_back_to_list(self, context, main_page):
+        """상세 → 목록 복귀.
+
+        1) 팝업이 열려 있으면 팝업만 닫는다
+        2) 상세 표식이 안 보이고 목록이 보이면 이미 목록 화면 → 아무것도 안 누름
+        3) [목록] 버튼(listBtn)을 눌러 복귀하고, 상세가 사라지고 목록이 보일 때까지 확인
+        4) 그래도 안 되면 브라우저 뒤로가기
+        """
+        for pg in list(context.pages):
+            if pg is not main_page:
+                try:
+                    await pg.close()
+                except Exception:
+                    pass
+
+        if not await self._detail_visible(main_page) and await self.find_visible_list_frame(main_page):
+            return True
+
+        for frame in main_page.frames:
+            try:
+                btns = await frame.query_selector_all(CLOSE_BUTTON_SELECTOR)
+            except Exception:
+                continue
+            for btn in btns:
+                try:
+                    if not await btn.is_visible():
+                        continue
+                    await btn.click()
+                    # 상세 표식이 사라지고 목록이 보일 때까지 대기
+                    for _ in range(20):
+                        await asyncio.sleep(0.25)
+                        if not await self._detail_visible(main_page) and await self.find_visible_list_frame(main_page):
+                            return True
+                except Exception:
+                    continue
+
+        try:
+            await main_page.go_back()
+        except Exception:
+            pass
+        for _ in range(20):
+            await asyncio.sleep(0.25)
+            if not await self._detail_visible(main_page) and await self.find_visible_list_frame(main_page):
+                return True
+        return False
+
+    # ---------- 페이징 처리 ----------
+    async def _list_signature(self, page):
+        """현재 목록의 식별값 (페이지 이동이 실제로 일어났는지 판별용)"""
+        frame = await self.find_visible_list_frame(page)
+        if not frame:
+            return None
+        posts = await self.get_visible_posts(frame)
+        parts = []
+        for el in posts[:3]:
+            try:
+                parts.append((await el.inner_text()).strip())
+            except Exception:
+                continue
+        return "|".join(parts) + f"#{len(posts)}"
+
+    async def _expand_all_posts(self, page, need=None):
+        """'더보기' 버튼/무한스크롤로 잘려 있는 목록을 끝까지(또는 need개까지) 펼친다"""
+        for _ in range(50):
+            frame = await self.find_visible_list_frame(page)
+            if not frame:
+                return
+            posts = await self.get_visible_posts(frame)
+            before = len(posts)
+            if need is not None and before >= need:
+                return
+
+            clicked = False
+            for fr in page.frames:
+                try:
+                    btn = await fr.query_selector(".btn_more, ._moreBtn, a:has-text('더보기'), button:has-text('더보기')")
+                except Exception:
+                    continue
+                if btn:
+                    try:
+                        if await btn.is_visible():
+                            await btn.click()
+                            clicked = True
+                            break
+                    except Exception:
+                        pass
+
+            if not clicked and posts:
+                # 더보기 버튼이 없으면 무한스크롤 가정: 마지막 게시글까지 스크롤
+                try:
+                    await posts[-1].scroll_into_view_if_needed()
+                except Exception:
+                    pass
+
+            grew = False
+            for _ in range(8):
+                await asyncio.sleep(0.3)
+                frame2 = await self.find_visible_list_frame(page)
+                if frame2 and len(await self.get_visible_posts(frame2)) > before:
+                    grew = True
+                    break
+            if not grew:
+                return
+
+    async def _current_page_no(self, page):
+        """페이징 바에서 현재 페이지 번호를 읽는다 (li.active > span 구조)"""
+        for frame in page.frames:
+            try:
+                el = await frame.query_selector(
+                    ".pagination .active, .paging strong, .paging .on, .paginate strong, .page_navi strong"
+                )
+                if el and await el.is_visible():
+                    return int((await el.inner_text()).strip())
+            except Exception:
+                continue
+        return None
+
+    async def _goto_page_js(self, page, n):
+        """그룹웨어 자체 페이징 함수 SmwWorkList.fn.list.goPage(n)를 직접 호출"""
+        for frame in page.frames:
+            try:
+                ok = await frame.evaluate(
+                    "(n) => { try { if (window.SmwWorkList && SmwWorkList.fn && SmwWorkList.fn.list"
+                    " && SmwWorkList.fn.list.goPage) { SmwWorkList.fn.list.goPage(n); return true; } }"
+                    " catch(e) {} return false; }",
+                    n,
+                )
+                if ok:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    async def _wait_list_stable(self, page, timeout_ms=6000):
+        """보이는 게시글 수가 연속 2회 동일해질 때까지 대기 (렌더링 도중 카운트하는 것 방지)"""
+        last = -1
+        for _ in range(max(2, int(timeout_ms / 300))):
+            frame = await self.find_visible_list_frame(page)
+            cnt = len(await self.get_visible_posts(frame)) if frame else 0
+            if cnt > 0 and cnt == last:
+                return cnt
+            last = cnt
+            await asyncio.sleep(0.3)
+        return max(last, 0)
+
+    async def _ensure_on_page(self, page, page_no):
+        """상세에서 복귀하며 목록이 다른 페이지로 리셋됐으면 원래 페이지로 되돌린다"""
+        cur = await self._current_page_no(page)
+        if cur is None or cur == page_no:
+            return
+        self.log(f"  └ 🔁 목록이 {cur}페이지로 리셋됨 → {page_no}페이지로 재이동")
+        if await self._goto_page_js(page, page_no):
+            await self._wait_list_stable(page)
+            return
+        # JS 호출 실패 시 숫자 링크 클릭으로 폴백
+        for frame in page.frames:
+            try:
+                links = await frame.query_selector_all(".pagination a, .paging a, .paginate a, .page_navi a")
+            except Exception:
+                continue
+            for a in links:
+                try:
+                    if (await a.inner_text()).strip() == str(page_no) and await a.is_visible():
+                        await a.click()
+                        await self._wait_list_stable(page)
+                        return
+                except Exception:
+                    continue
+
+    async def go_next_page(self, page):
+        """숫자 페이징(현재+1) 또는 '다음' 버튼으로 다음 페이지 이동. 이동했으면 True."""
+        sig_before = await self._list_signature(page)
+        if sig_before is None:
+            return False
+
+        clicked = False
+
+        # 1) 숫자 페이징: 다음 번호 링크가 존재할 때만 이동 (goPage 직접 호출 → 링크 클릭 폴백)
+        cur_no = await self._current_page_no(page)
+        if cur_no is not None:
+            next_link = None
+            for frame in page.frames:
+                try:
+                    links = await frame.query_selector_all(".paging a, .pagination a, .paginate a, .page_navi a, .pageList a")
+                except Exception:
+                    continue
+                for a in links:
+                    try:
+                        if (await a.inner_text()).strip() == str(cur_no + 1) and await a.is_visible():
+                            next_link = a
+                            break
+                    except Exception:
+                        continue
+                if next_link:
+                    break
+            if next_link:
+                if await self._goto_page_js(page, cur_no + 1):
+                    clicked = True
+                else:
+                    try:
+                        await next_link.click()
+                        clicked = True
+                    except Exception:
+                        pass
+
+        # 2) '다음' 화살표 버튼
+        if not clicked:
+            for frame in page.frames:
+                try:
+                    btns = await frame.query_selector_all(
+                        "a.page_next, a.next, button.next, a.btn_next, button.btn_next, "
+                        "a[title*='다음'], button[title*='다음'], a._next, ._nextBtn"
+                    )
+                except Exception:
+                    continue
+                for b in btns:
+                    try:
+                        if not await b.is_visible():
+                            continue
+                        cls = (await b.get_attribute("class")) or ""
+                        if "disabled" in cls or "off" in cls:
+                            continue
+                        await b.click()
+                        clicked = True
+                        break
+                    except Exception:
+                        continue
+                if clicked:
+                    break
+
+        if not clicked:
+            return False
+
+        # 목록 내용이 실제로 바뀌었는지 확인 (마지막 페이지에서 헛클릭한 경우 False)
+        for _ in range(20):
+            await asyncio.sleep(0.3)
+            sig_after = await self._list_signature(page)
+            if sig_after and sig_after != sig_before:
+                return True
+        return False
+
+    # ---------- 초고속: 상세 진입 없이 API만으로 전체 처리 ----------
+    @staticmethod
+    def _walk_file_entries(node, out):
+        """selectWork 응답 JSON 어디에 있든 첨부파일 항목(fileId=WF..., trgtId)을 재귀 수집"""
+        if isinstance(node, dict):
+            if str(node.get("fileId", "")).startswith("WF") and node.get("trgtId"):
+                out.append(node)
+            for value in node.values():
+                GroupwareDownloaderApp._walk_file_entries(value, out)
+        elif isinstance(node, list):
+            for value in node:
+                GroupwareDownloaderApp._walk_file_entries(value, out)
+
+    async def _collect_work_ids(self, context):
+        """감청 버퍼 + 현재 DOM에서 게시글 ID(WK...)를 수집"""
+        ids = list(self._sniffed_work_ids)
+        for pg in context.pages:
+            for frame in pg.frames:
+                try:
+                    html = await frame.content()
+                except Exception:
+                    continue
+                ids += WORK_ID_RE.findall(html)
+        return list(dict.fromkeys(ids))
+
+    async def _mark_work_done(self, context, item):
+        """게시글 상태를 '완료'로 변경 (updateWorkStatus API 직접 호출)"""
+        try:
+            resp = await context.request.post(
+                STATUS_API,
+                data={
+                    "workId": item.get("workId"),
+                    "workBoxId": BOARD_WB_ID,
+                    "workStatusId": item.get("workStatusId"),
+                    "nextStatusId": DONE_STATUS_ID,
+                    "ntcnSetupTrgt": 0,
+                },
+                headers={"Referer": BOARD_MENU_URL},
+                timeout=15000,
+            )
+            if not resp.ok:
+                return False
+            try:
+                body = await resp.json()
+                return str(body.get("responseCode", "0")) == "0"
+            except Exception:
+                return True  # JSON이 아니어도 HTTP 성공이면 성공으로 간주
+        except Exception:
+            return False
+
+    async def api_mode(self, context, page, d_path):
+        """게시글을 열지 않고: 목록에서 WK id 수집 → selectWork API로 파일 목록 조회 → 바로 다운로드.
+        진행 불가 상황이면 None을 반환해 화면 순회 방식(legacy_mode)으로 폴백한다."""
+        download_count = skip_count = fail_count = 0
+
+        # 사용자가 조회를 여러 번 바꿨을 수 있으므로, 버퍼를 비우고 현재 조회 조건으로
+        # 목록을 재요청해서 '지금 화면 기준'의 게시글만 수집한다
+        self._sniffed_work_ids.clear()
+        if await self._goto_page_js(page, 1):
+            for _ in range(20):
+                await asyncio.sleep(0.25)
+                if self._sniffed_work_ids:
+                    break
+
+        work_ids = await self._collect_work_ids(context)
+
+        # 페이징이 있으면 목록 페이지만 넘기며 WK id 추가 수집 (상세 진입 없음)
+        page_no = 1
+        while page_no < 100 and await self.go_next_page(page):
+            page_no += 1
+            await asyncio.sleep(0.5)
+            work_ids = list(dict.fromkeys(work_ids + await self._collect_work_ids(context)))
+            self.log(f"📖 {page_no}페이지 목록 수집... (게시글 후보 누적 {len(work_ids)}개)")
+
+        if not work_ids:
+            return None
+
+        self.log(f"📡 게시글 후보 {len(work_ids)}개, 첨부파일 정보를 API로 조회합니다...")
+
+        # selectWork 일괄 조회 (10개씩 나눠 호출)
+        items = []
+        for i in range(0, len(work_ids), 10):
+            chunk = work_ids[i:i + 10]
+            try:
+                resp = await context.request.post(
+                    DETAIL_API,
+                    data={"workIdList": chunk},
+                    headers={"Referer": BOARD_MENU_URL},
+                    timeout=30000,
+                )
+                body = await resp.json()
+                items += body.get("data") or []
+            except Exception as e:
+                self.log(f"⚠️ 상세 API 오류: {e}")
+                return None
+
+        # 이 게시판의 글만 남긴다 (감청 중 다른 화면의 WK id가 섞였을 수 있음)
+        items = [it for it in items if it.get("workBoxId") == BOARD_WB_ID]
+        if not items:
+            return None
+
+        self.log(f"📋 [결과] 이 게시판의 게시글 {len(items)}개, 다운로드를 시작합니다.")
+
+        for it in items:
+            subject = (it.get("workSubject") or "").strip()
+            found = []
+            self._walk_file_entries(it, found)
+
+            # fileId 기준 중복 제거
+            files, seen = [], set()
+            for f in found:
+                if f["fileId"] not in seen:
+                    seen.add(f["fileId"])
+                    files.append(f)
+
+            self.log(f"🐾 {subject[:30]}")
+            if not files:
+                self.log("  └ 🍃 첨부파일 없음")
+                continue
+
+            item_ok = 0
+            for f in files:
+                fname = str(f.get("realFileName") or f.get("fileName") or f["fileId"])
+                if PDF_ONLY and not fname.lower().endswith(".pdf"):
+                    skip_count += 1
+                    self.log(f"  └ 🙈 [건너뜀] PDF 아님: {fname}")
+                    continue
+                status, info = await self.download_via_api(context, [f["trgtId"]], f["fileId"], d_path)
+                if status == "ok":
+                    download_count += 1
+                    item_ok += 1
+                    self.log(f"  └ 💾 [다운로드 성공] {info}")
+                elif status == "skip":
+                    skip_count += 1
+                    self.log(f"  └ 🙈 [건너뜀] PDF 아님: {info}")
+                else:
+                    fail_count += 1
+                    self.log(f"  └ 💔 [실패] {info}")
+
+            # 다운로드에 성공한 글만, 현재 상태가 등록/제출일 때만 '완료'로 변경
+            if self._mark_done_flag and item_ok > 0:
+                cur_status = it.get("workStatusId")
+                cur_name = (it.get("workStatusName") or "").strip() or cur_status
+                if cur_status == DONE_STATUS_ID:
+                    self.log("  └ 🏁 이미 '완료' 상태")
+                elif cur_status not in CHANGEABLE_STATUS_IDS:
+                    self.log(f"  └ 🚫 현재 상태가 '{cur_name}'라 변경하지 않음 (등록/제출만 변경)")
+                elif await self._mark_work_done(context, it):
+                    self.log("  └ 🏁 상태 '완료' 변경", bold=True)
+                else:
+                    self.log("  └ ⚠️ 상태 변경 실패 (권한/워크플로 확인 필요)")
+
+        return download_count, skip_count, fail_count
+
+    async def legacy_mode(self, context, page, d_path):
+        """예전 방식: 게시글을 하나씩 열고 닫으며 수집 (API 방식이 막혔을 때 폴백)"""
+        download_count = skip_count = fail_count = 0
+
+        page_no = 1
+        while True:
+            list_frame = await self.wait_visible_list_frame(page, timeout_ms=5000)
+            if not list_frame:
+                self.log("⚠️ [경고] 게시글을 탐색하지 못했습니다. 목록 화면이 올바른지 확인해주세요.")
+                break
+
+            # 목록 렌더링이 끝나 개수가 안정될 때까지 대기
+            await self._wait_list_stable(page)
+
+            # 더보기/무한스크롤로 잘려 있는 목록을 먼저 끝까지 펼친다
+            await self._expand_all_posts(page)
+            list_frame = await self.wait_visible_list_frame(page, timeout_ms=5000)
+            total_count = len(await self.get_visible_posts(list_frame)) if list_frame else 0
+            self.log(f"📋 [결과] {page_no}페이지: 게시글 {total_count}개")
+
+            for idx in range(total_count):
+                try:
+                    # 네비게이션 후 요소가 stale해지므로 매번 재조회 (보이는 요소만)
+                    list_frame = await self.wait_visible_list_frame(page, timeout_ms=5000)
+                    if not list_frame:
+                        self.log(f"[{idx + 1}/{total_count}] 목록 화면을 다시 찾지 못해 중단합니다.")
+                        break
+
+                    # 복귀하며 다른 페이지로 리셋됐으면 원래 페이지로 되돌린다
+                    await self._ensure_on_page(page, page_no)
+
+                    # 이 페이지의 전체 개수(total_count)만큼 목록이 렌더링될 때까지 대기
+                    for _ in range(20):
+                        list_frame = await self.find_visible_list_frame(page)
+                        if list_frame and len(await self.get_visible_posts(list_frame)) >= total_count:
+                            break
+                        await asyncio.sleep(0.3)
+                    if not list_frame:
+                        self.log(f"[{idx + 1}/{total_count}] 목록 화면을 다시 찾지 못해 중단합니다.")
+                        break
+
+                    curr_posts = await self.get_visible_posts(list_frame)
+                    if idx >= len(curr_posts):
+                        # 상세에서 복귀하면서 목록이 다시 잘렸으면 필요한 만큼 다시 펼친다
+                        await self._expand_all_posts(page, need=idx + 1)
+                        list_frame = await self.wait_visible_list_frame(page, timeout_ms=3000)
+                        curr_posts = await self.get_visible_posts(list_frame) if list_frame else []
+                        if idx >= len(curr_posts):
+                            self.log(f"  └ ⚠️ 목록에 게시글이 {len(curr_posts)}개뿐이라 이 페이지를 중단합니다. (예상 {total_count}개)")
+                            break
+
+                    post_elem = curr_posts[idx]
+                    post_title = (await post_elem.inner_text()).strip().replace("\n", "")
+                    self.log(f"🐾 [{idx + 1}/{total_count}] 진입: {post_title[:25]}")
+
+                    # 이전 게시글에서 감청된 ID가 섞이지 않도록 버퍼 초기화 후 클릭
+                    self._sniffed_file_ids.clear()
+                    self._sniffed_trgt_ids.clear()
+
+                    await post_elem.click()
+
+                    # 상세 화면(첨부 영역 DOM 또는 파일 ID 응답)이 뜰 때까지 대기
+                    if not await self.wait_detail_loaded(context, timeout_ms=7000):
+                        self.log("  └ 상세 화면 로딩 실패(또는 첨부 영역 없음), 다음 글로 넘어갑니다.")
+                        await self.go_back_to_list(context, page)
+                        continue
+
+                    trgt_ids, file_ids = await self.collect_ids(context)
+
+                    # 첨부 목록은 DOM에 보이는데 파일 ID 응답이 아직 안 왔으면 잠시 더 대기
+                    if not file_ids and await self.find_in_context(context, "input[name='file_checkbox']"):
+                        for _ in range(10):
+                            await asyncio.sleep(0.3)
+                            trgt_ids, file_ids = await self.collect_ids(context)
+                            if file_ids:
+                                break
+
+                    if not file_ids:
+                        self.log("  └ 🍃 첨부파일 없음")
+                    elif not trgt_ids:
+                        self.log(f"  └ [실패] 파일 {len(file_ids)}개 발견했으나 게시글 ID(SC...)를 못 찾음")
+                        fail_count += len(file_ids)
+                    else:
+                        for file_id in file_ids:
+                            status, info = await self.download_via_api(context, trgt_ids, file_id, d_path)
+                            if status == "ok":
+                                download_count += 1
+                                self.log(f"  └ 💾 [다운로드 성공] {info}")
+                            elif status == "skip":
+                                skip_count += 1
+                                self.log(f"  └ 🙈 [건너뜀] PDF 아님: {info}")
+                            else:
+                                fail_count += 1
+                                self.log(f"  └ 💔 [실패] {info}")
+
+                    if not await self.go_back_to_list(context, page):
+                        self.log("  └ [경고] 목록 복귀 실패")
+
+                except Exception as e:
+                    fail_count += 1
+                    self.log(f"[{idx + 1}/{total_count}] 처리 오류: {e}")
+                    await self.go_back_to_list(context, page)
+
+            # 다음 페이지가 있으면 이동해서 계속, 없으면 종료
+            if not await self.go_next_page(page):
+                break
+            page_no += 1
+            self.log(f"📖 다음 페이지로 이동합니다. ({page_no}페이지)")
+
+        return download_count, skip_count, fail_count
+
+    async def automation_logic(self, d_path):
+        download_count = skip_count = fail_count = 0
+
+        self.log("🚀 [안내] 브라우저를 실행합니다.")
+
+        # AJAX 응답에 실려 오는 각종 ID(파일 WF / 게시글 WK / 항목 SC)를 감청해서 모은다
+        self._sniffed_file_ids = set()
+        self._sniffed_trgt_ids = set()
+        self._sniffed_work_ids = set()
+
+        async with async_playwright() as p:
+            # 전용 프로필을 사용해 쿠키/자동로그인 정보를 실행 간에 유지
+            # (처음 한 번만 로그인하면, 세션이 유효한 동안 다음 실행부터는 로그인 생략됨)
+            # exe 배포를 고려해 PC에 설치된 크롬 → 엣지 → Playwright 크로미움 순으로 시도
+            context = None
+            for channel in ("chrome", "msedge", None):
+                try:
+                    kwargs = dict(
+                        headless=False,
+                        args=["--start-maximized"],
+                        viewport=None,
+                        accept_downloads=True,
+                    )
+                    if channel:
+                        kwargs["channel"] = channel
+                    context = await p.chromium.launch_persistent_context(PROFILE_DIR, **kwargs)
+                    break
+                except Exception:
+                    continue
+
+            if context is None:
+                self.log("💔 [오류] 실행할 브라우저를 찾지 못했습니다. (크롬/엣지 설치 필요)")
+                self.root.after(0, self._set_finished, 0, 0, 0)
+                return
+
+            async def sniff_response(resp):
+                try:
+                    ctype = resp.headers.get("content-type", "")
+                    if not any(t in ctype for t in ("json", "javascript", "text", "html")):
+                        return
+                    body = await resp.text()
+                    self._sniffed_file_ids.update(FILE_ID_RE.findall(body))
+                    self._sniffed_trgt_ids.update(TRGT_ID_RE.findall(body))
+                    self._sniffed_work_ids.update(WORK_ID_RE.findall(body))
+                except Exception:
+                    pass
+
+            def attach_sniffer(pg):
+                pg.on("response", lambda resp: asyncio.ensure_future(sniff_response(resp)))
+
+            # 기존/신규 모든 페이지(팝업 포함)의 응답을 감청
+            context.on("page", attach_sniffer)
+            for pg in context.pages:
+                attach_sniffer(pg)
+
+            page = context.pages[0] if context.pages else await context.new_page()
+            page.set_default_timeout(10000)
+
+            self.log(f"🧭 [이동] {BOARD_MENU_URL[:60]}...")
+            try:
+                await page.goto(BOARD_MENU_URL)
+            except Exception:
+                try:
+                    await page.goto(LOGIN_URL)
+                except Exception:
+                    pass
+
+            self.log("⏳ [대기] 브라우저에서 (로그인 후) 날짜, 게시글 개수 조회까지 마치고, 아래 버튼을 눌러주세요.")
+            await self.wait_user_confirm()
+
+            self.log("🔍 [탐색] 게시글 목록을 수집합니다...")
+
+            # 1순위: API 방식 (상세 진입 없이 초고속), 실패 시 화면 순회 방식으로 폴백
+            result = None
+            try:
+                result = await self.api_mode(context, page, d_path)
+            except Exception as e:
+                self.log(f"⚠️ API 방식 오류: {e}")
+
+            if result is None:
+                self.log("⚠️ API 방식 진행 불가 → 화면 순회 방식으로 전환합니다.")
+                result = await self.legacy_mode(context, page, d_path)
+
+            download_count, skip_count, fail_count = result
+
+            self.log("\n♡₊˚ ─────────────────────── ˚₊♡")
+            self.log(f"🎉 [완료] 다운로드 {download_count}건 / 건너뜀 {skip_count}건 / 실패 {fail_count}건")
+            self.log("♡₊˚ ─────────────────────── ˚₊♡")
+
+            await context.close()
+
+        self.root.after(0, self._set_finished, download_count, skip_count, fail_count)
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = GroupwareDownloaderApp(root)
+    root.mainloop()
